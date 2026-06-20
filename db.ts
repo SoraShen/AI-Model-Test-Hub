@@ -5,6 +5,18 @@ import { encryptSecret, hasEncryptionKey, isEncrypted } from './crypto';
 
 const db = new Database('platform.db');
 
+// Performance pragmas.
+// better-sqlite3 runs synchronously and blocks the Node.js event loop for the
+// duration of every query, so slow disk I/O directly translates into request
+// "卡顿" (the SSE stream of other in-flight requests stalls while a query runs).
+// - WAL lets readers run concurrently with a writer and makes commits cheaper.
+// - synchronous = NORMAL is safe under WAL and avoids an fsync on every commit.
+// - busy_timeout prevents instant "database is locked" errors under concurrency.
+db.pragma('journal_mode = WAL');
+db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
+db.pragma('foreign_keys = ON');
+
 // Initialize database
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -266,6 +278,17 @@ const seedDefaultUserModelAccess = () => {
   tx(modelIds);
 };
 
+// Indexes that back the History queries. Without these, listing history does a
+// full table scan + filesort on every page load, which gets slower (and blocks
+// the event loop longer) as the table grows.
+const ensureHistoryIndexes = () => {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_history_timestamp ON history(timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_history_user_timestamp ON history(user_id, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_user_models_user ON user_models(user_id);
+  `);
+};
+
 seedUsers();
 migrateExpandModelTypes();
 migrateFixBrokenModelForeignKeys();
@@ -274,5 +297,6 @@ migrateModelTemplates();
 seedModels();
 migrateAndEncryptExternalKeys();
 seedDefaultUserModelAccess();
+ensureHistoryIndexes();
 
 export default db;

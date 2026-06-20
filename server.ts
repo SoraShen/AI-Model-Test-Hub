@@ -627,6 +627,50 @@ function sseWrite(res: any, event: string, data: string) {
     res.write(`data: ${line}\n`);
   }
   res.write('\n');
+  // Flush through any compression/proxy layer so deltas reach the browser
+  // immediately instead of being batched (the main cause of "卡顿" streaming).
+  res.flush?.();
+}
+
+// Set up a streaming (SSE) response and return helpers to keep it healthy:
+// - X-Accel-Buffering: no  -> tells Nginx not to buffer the stream
+// - heartbeat comments     -> keep proxies/load balancers from idle-timing out
+//                             during long model "thinking" gaps
+// - AbortController         -> cancel the upstream model request as soon as the
+//                             client disconnects, freeing the socket and quota
+function initSse(req: any, res: any): { signal: AbortSignal; cleanup: () => void; aborted: () => boolean } {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const ac = new AbortController();
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+      res.flush?.();
+    } catch {
+      /* socket already closed */
+    }
+  }, 15000);
+
+  let done = false;
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    clearInterval(heartbeat);
+  };
+
+  // Stop the heartbeat once the response is fully flushed, regardless of which
+  // code path called res.end().
+  res.on('finish', cleanup);
+  req.on('close', () => {
+    cleanup();
+    if (!ac.signal.aborted) ac.abort();
+  });
+
+  return { signal: ac.signal, cleanup, aborted: () => ac.signal.aborted };
 }
 
 function extractOpenAiDelta(obj: any): string {
@@ -705,10 +749,7 @@ app.post('/api/test/stream', authenticate, upload.any(), async (req: any, res) =
   const enableThinking = String(enable_thinking ?? '').toLowerCase() === 'true';
   model._enable_thinking = enableThinking;
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+  const { signal, cleanup, aborted } = initSse(req, res);
 
   const startMs = Date.now();
   let firstDeltaMs: number | null = null;
@@ -789,10 +830,11 @@ app.post('/api/test/stream', authenticate, upload.any(), async (req: any, res) =
     // Some omni models only support streaming; enforce it here.
     if (isOmniFlash) upstreamPayload.stream = true;
 
-    const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(upstreamPayload) });
+    const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(upstreamPayload), signal });
     if (!upstream.ok) {
       const raw = await upstream.text();
       sseWrite(res, 'error', raw || `Upstream error (${upstream.status})`);
+      cleanup();
       res.end();
       return;
     }
@@ -817,6 +859,7 @@ app.post('/api/test/stream', authenticate, upload.any(), async (req: any, res) =
     };
     sseWrite(res, 'metrics', JSON.stringify(metrics));
     sseWrite(res, 'done', '');
+    cleanup();
     res.end();
 
     if (full) {
@@ -829,6 +872,9 @@ app.post('/api/test/stream', authenticate, upload.any(), async (req: any, res) =
       }
     }
   } catch (e: any) {
+    cleanup();
+    // Client navigated away / aborted: nothing left to write to.
+    if (aborted()) return;
     sseWrite(res, 'error', e?.message || 'Stream failed');
     res.end();
   }
@@ -1028,10 +1074,7 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
     }
   };
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+  const { signal, cleanup, aborted } = initSse(req, res);
 
   const startMs = Date.now();
   let firstDeltaMs: number | null = null;
@@ -1080,7 +1123,7 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
         };
         if (isDashScopeCompatible(endpoint)) omniPayload.enable_thinking = false;
 
-        const upstreamOmni = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(omniPayload) });
+        const upstreamOmni = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(omniPayload), signal });
         if (!upstreamOmni.ok) {
           sseWrite(res, 'error', await upstreamOmni.text());
           return res.end();
@@ -1131,7 +1174,7 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
         };
       }
 
-      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
+      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), signal });
       if (!upstream.ok) {
         sseWrite(res, 'error', await upstream.text());
         return res.end();
@@ -1202,7 +1245,7 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
         };
       }
 
-      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
+      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), signal });
       if (!upstream.ok) {
         sseWrite(res, 'error', await upstream.text());
         return res.end();
@@ -1285,7 +1328,7 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
         };
       }
 
-      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload) });
+      const upstream = await fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payload), signal });
       if (!upstream.ok) {
         sseWrite(res, 'error', await upstream.text());
         return res.end();
@@ -1328,6 +1371,8 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
     sseWrite(res, 'error', 'Unknown pipeline');
     res.end();
   } catch (e: any) {
+    cleanup();
+    if (aborted()) return;
     sseWrite(res, 'error', e?.message || 'Stream failed');
     res.end();
   }
@@ -1335,6 +1380,14 @@ app.post('/api/agent/run/stream', authenticate, upload.any(), async (req: any, r
 
 // History
 app.get('/api/history', authenticate, (req: any, res) => {
+  // Bound the payload: history rows hold full model inputs/outputs, so an
+  // unbounded SELECT can return many MB and stall the client (卡顿). Allow an
+  // override via ?limit= but cap it to keep responses responsive.
+  const DEFAULT_LIMIT = 500;
+  const MAX_LIMIT = 2000;
+  const requested = Number(req.query?.limit);
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, MAX_LIMIT) : DEFAULT_LIMIT;
+
   let history;
   if (req.user.role === 'admin') {
     history = db.prepare(`
@@ -1343,7 +1396,8 @@ app.get('/api/history', authenticate, (req: any, res) => {
       JOIN users u ON h.user_id = u.id 
       JOIN models m ON h.model_id = m.id 
       ORDER BY h.timestamp DESC
-    `).all();
+      LIMIT ?
+    `).all(limit);
   } else {
     history = db.prepare(`
       SELECT h.*, u.username, m.name as model_name 
@@ -1352,7 +1406,8 @@ app.get('/api/history', authenticate, (req: any, res) => {
       JOIN models m ON h.model_id = m.id 
       WHERE h.user_id = ? 
       ORDER BY h.timestamp DESC
-    `).all(req.user.id);
+      LIMIT ?
+    `).all(req.user.id, limit);
   }
   res.json(history);
 });

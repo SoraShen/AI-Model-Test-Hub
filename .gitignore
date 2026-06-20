@@ -10,4 +10,6 @@ DEPLOYMENT_HUAWEI_CLOUDFLARE.md
 *.m4a
 platform.db
 platform.db-journal
+platform.db-wal
+platform.db-shm
 *.db.bak.*

@@ -161,15 +161,23 @@ pm2 startup
 sudo nano /etc/nginx/sites-available/ai-model-test-hub
 ```
 
-示例配置：
+示例配置（**已针对 SSE 流式输出做反代优化，解决“卡顿”问题**）：
 
 ```nginx
+# 压缩静态资源，加快首屏（注意：SSE 流不会被压缩，见下方 location）
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
 server {
   listen 80;
   server_name your-domain.com;
 
+  # 音视频/图片以 base64 data URL 上传，单请求可能较大
   client_max_body_size 50m;
 
+  # 普通请求（静态资源 + 非流式 API）
   location / {
     proxy_pass http://127.0.0.1:3000;
     proxy_http_version 1.1;
@@ -178,8 +186,32 @@ server {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
   }
+
+  # 流式接口（SSE）：必须关闭缓冲，否则 token 会被 Nginx 攒成一坨再下发，
+  # 表现为“先卡很久再一次性蹦出一大段” —— 即首 token 时延(TTFT)虚高 + 卡顿。
+  location ~ ^/api/(test|agent/run)/stream$ {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # 关键：关闭一切缓冲/缓存，逐帧透传
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    chunked_transfer_encoding on;
+    proxy_set_header Connection '';
+
+    # 慢模型“思考”时连接可能长时间无数据，拉长超时避免被掐断（应用层另有 15s 心跳）
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+  }
 }
 ```
+
+> 后端已经在 SSE 响应里加了 `X-Accel-Buffering: no`，即使你忘了写上面的 `proxy_buffering off`，Nginx 也会对这些响应自动关闭缓冲。但显式配置更稳妥（其它代理/CDN 不认这个头）。
 
 启用并重载：
 
@@ -281,5 +313,65 @@ pm2 restart ai-model-test-hub --update-env
 
 ```bash
 cd /opt/ai-model-test-hub && git pull --ff-only && npm run build && pm2 restart ai-model-test-hub
+```
+
+---
+
+## 性能优化：卡顿与时延排查
+
+“卡顿/时延”通常来自四层，按从高到低的命中率排查：
+
+### 1) SSE 被代理缓冲（最常见的“流式卡顿”）
+
+现象：输出不是逐字蹦出，而是“卡很久 → 一次性冒出一大段”。
+
+原因：Nginx / CDN 默认会缓冲反代响应，把流式 token 攒起来再下发。
+
+解决：
+
+- 用上面的 Nginx 配置，对 `/api/test/stream`、`/api/agent/run/stream` 设置 `proxy_buffering off`。
+- 后端已自动在 SSE 响应加 `X-Accel-Buffering: no`，并每 15s 发一次心跳注释（`: ping`），避免空闲超时把连接掐断。
+- 若前面还套了 CDN（Cloudflare 等），需为这两个路径关闭缓存/代理缓冲，或让其直连源站。
+
+### 2) Node 事件循环被 SQLite 同步查询阻塞
+
+`better-sqlite3` 是**同步**的：每条查询执行期间会卡住整个事件循环，导致此刻所有其它请求（包括正在进行的 SSE 流）一起卡顿。
+
+本仓库已做的优化（见 `db.ts`）：
+
+- 开启 **WAL** 日志模式 + `synchronous=NORMAL`：写入更快、读写并发更好。
+- 给 `history` 加索引（`timestamp`、`user_id+timestamp`）：History 列表不再全表扫描 + 排序。
+- `/api/history` 默认 `LIMIT 500`（可用 `?limit=` 覆盖，上限 2000）：避免一次性返回几十 MB 历史拖垮前端。
+
+进一步（数据量很大时）：定期归档/清理 `history` 旧数据。
+
+### 3) 上游模型 API 的网络时延（往往是 TTFT 的大头）
+
+- **就近部署**：服务器区域尽量与上游模型区域一致（例如用 `dashscope-intl` 就把机器放在能低延迟访问 intl 节点的区域），可显著降低首 token 时延。
+- 指标里 `ttft_ms`（首 token 时延）主要由“服务器 → 上游模型”这段决定，应用本身几乎不增加额外延迟。
+- 大音视频走 base64 data URL 会膨胀 ~33%，上传/转发更慢；尽量压缩后再传。
+
+### 4) 进程级稳定性（避免偶发卡死/重启）
+
+- 生产用 PM2 常驻，并开启异常自动重启与内存上限：
+
+```bash
+NODE_ENV=production pm2 start "npm run dev" --name ai-model-test-hub \
+  --max-memory-restart 512M --time
+pm2 save
+```
+
+- 客户端中途关闭页面时，后端会通过 `AbortController` **主动取消上游请求**，避免“僵尸流”堆积占用连接与额度，从而减少高并发下的卡顿。
+
+### 快速自检
+
+```bash
+# 看 SSE 是否真的逐帧返回（应当看到 event: delta 一行行陆续出现，而不是最后一次性出现）
+curl -N -s -X POST http://127.0.0.1:3000/api/test/stream \
+  -H 'Cookie: token=<你的登录token>' \
+  -F model_id=<id> -F input_text='hello' -F stream=true
+
+# 确认 SQLite 已进入 WAL 模式（应输出 wal）
+sqlite3 platform.db 'PRAGMA journal_mode;'
 ```
 
